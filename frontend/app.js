@@ -574,14 +574,58 @@ function LevelTabs(st, cur, action) {
   const lv = levelsOf(st); if (lv.length < 2) return '';
   return `<div class="tabs sm-levels">${lv.map(l => `<button type="button" class="${cur === l.id ? 'on' : ''}" data-action="${action}" data-v="${esc(l.id)}">${esc(l.name)}</button>`).join('')}</div>`;
 }
+// ── 3D seat map (seat3d.js draws; this turns the event's layout into what it draws and keeps picking here) ──
+const S3D = { ctx: null, key: '', model: null };
+const hash32 = s => { let h = 2166136261; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); } return (h >>> 0).toString(36); };
+function seat3dModel(ev, sel) {
+  const st = ev.seating, L = layoutOf(st), lvs = levelsOf(st), slot = sel?.slotId || '';
+  const key = ev.id + ':' + hash32(JSON.stringify([st.sections, st.prices, st.levels, st.stage, st.removed, st.labels, st.areas, ev.ticketTypes.map(t => [t.id, t.name, t.price]), slot, ev.name]));
+  if (S3D.key === key) return S3D.model;
+  const li = id => Math.max(0, lvs.findIndex(l => l.id === id)), ttOf = id => ev.ticketTypes.find(t => t.id === id);
+  const price = t => t ? listPrice(t, slot) : 0;
+  // a point in a section's own coordinates → venue coordinates (same transform as seatLayout)
+  const toVenue = (g, x, y) => { const a = (+g.sec.rot || 0) * Math.PI / 180, c = Math.cos(a), sn = Math.sin(a), dx = x - g.cx, dy = y - g.cy;
+    return [(+g.sec.x || 0) + g.cx + dx * c - dy * sn, (+g.sec.y || 0) + g.cy + dx * sn + dy * c]; };
+  const secs = L.secs.map((g, i) => ({ i, id: g.sec.id, code: g.sec.code, name: g.sec.name, li: li(g.level), kind: g.kind }));
+  const seats = [], ga = [], fromByLevel = {};
+  L.secs.forEach((g, i) => {
+    const sec = g.sec, gw = Math.max(16, Math.min(60, +sec.gap || 26)), rg = Math.max(20, Math.min(80, +sec.rowGap || 30)), lvi = li(g.level);
+    if (g.kind === 'ga') {
+      const t = ttOf(sec.ticketTypeId), b = g.box;
+      ga.push({ sec: i, code: sec.code, name: sec.name, li: lvi, price: price(t), color: t ? tierColor(ev, t.id) : '#c9c5ba', spots: g.local.map(p => p.id),
+        corners: [[b.x, b.y], [b.x + b.w, b.y], [b.x + b.w, b.y + b.h], [b.x, b.y + b.h]].map(([x, y]) => toVenue(g, x, y)) });
+    }
+    const [ox, oy] = toVenue(g, g.cx, g.cy), rot = (+sec.rot || 0) * Math.PI / 180;
+    for (const p of g.local) {
+      const t = ttOf(p.tt);
+      // seats in rows face the way the section faces; seats round a table or booth face its middle
+      const yaw = g.kind === 'rows' || g.kind === 'ga' ? -rot : Math.atan2(-(ox - p.gx), -(oy - p.gy));
+      seats.push({ id: p.id, x: p.gx, y: p.gy, li: lvi, r: g.kind === 'rows' ? p.r : 0, sec: i, ga: !!p.ga, tt: t ? t.id : '', color: t ? tierColor(ev, t.id) : '#c9c5ba',
+        price: price(t), ttName: t?.name || '', name: seatName(ev, p.id), yaw, gw, rg });
+      if (t && !p.ga) fromByLevel[lvi] = Math.min(fromByLevel[lvi] ?? Infinity, price(t));
+    }
+  });
+  S3D.key = key;
+  return S3D.model = { key, title: ev.name, venue: ev.venue, stage: st.stage, levels: lvs, secs, seats, ga, fromByLevel };
+}
+function seat3dMount() {
+  const slot = document.getElementById('s3dSlot'), c = S3D.ctx; if (!slot || !c || !window.Seat3D) return;
+  const { ev, av, sel, preview } = c;
+  Seat3D.show(slot, seat3dModel(ev, sel), { off: offSeats(av, sel?.slotId), mine: new Set(sel?.seats || []), preview: !!preview }, {
+    pick: id => A.pickSeat({ dataset: { v: id } }), pickGa: code => A.pickGa({ dataset: { v: code } }),
+    money: cents => money(cents, ev.currency), fail: () => { S.ui.seatView = '2d'; render(); } });
+}
 function BuyerSeatMap(ev, av, sel, preview) {
   const off = offSeats(av, sel?.slotId), used = [...new Set(Object.values(ev.seating.index || {}))], z = S.ui.zoom || 1;
   const lvs = levelsOf(ev.seating), lv = lvs.some(l => l.id === S.ui.bLevel) ? S.ui.bLevel : lvs[0].id;
   const mineOn = id => (sel?.seats || []).filter(s => (layoutOf(ev.seating).byId.get(s)?.level ?? '') === id).length;
-  return `<div class="card sm-buy"><div class="between wrap" style="margin-bottom:10px"><div><div class="eyebrow dash">Choose your seats</div><p class="small muted" style="margin-top:4px">Tap seats to select them. Tap again to remove.</p></div>
-      <div class="row"><button class="icon-btn" data-action="zoom" data-d="-1" aria-label="Zoom out">−</button><button class="icon-btn" data-action="zoom" data-d="1" aria-label="Zoom in">+</button></div></div>
-    ${lvs.length > 1 ? `<div class="tabs sm-levels">${lvs.map(l => `<button type="button" class="${lv === l.id ? 'on' : ''}" data-action="bLevel" data-v="${esc(l.id)}">${esc(l.name)}${mineOn(l.id) ? ` · ${mineOn(l.id)}` : ''}</button>`).join('')}</div>` : ''}
-    <div class="sm-scroll"><div style="width:${z * 100}%">${SeatCanvas(ev, { off, mine: sel?.seats, level: lv, preview })}</div></div>
+  const v3 = S.ui.seatView !== '2d' && !!window.Seat3D && !!window.WebGLRenderingContext;
+  if (v3) { S3D.ctx = { ev, av, sel, preview }; setTimeout(seat3dMount, 0); }   // after render()/modal() has put the slot on the page
+  return `<div class="card sm-buy"><div class="between wrap" style="margin-bottom:10px"><div><div class="eyebrow dash">Choose your seats</div><p class="small muted" style="margin-top:4px">${v3 ? 'Fly around the venue and tap any seat to see the view from it.' : 'Tap seats to select them. Tap again to remove.'}</p></div>
+      <div class="row">${window.Seat3D ? `<div class="tabs sm-mode"><button type="button" class="${v3 ? 'on' : ''}" data-action="seatView" data-v="3d">3D view</button><button type="button" class="${v3 ? '' : 'on'}" data-action="seatView" data-v="2d">Seat map</button></div>` : ''}
+      ${v3 ? '' : '<button class="icon-btn" data-action="zoom" data-d="-1" aria-label="Zoom out">−</button><button class="icon-btn" data-action="zoom" data-d="1" aria-label="Zoom in">+</button>'}</div></div>
+    ${v3 ? '<div class="s3d-slot" id="s3dSlot"></div>' : `${lvs.length > 1 ? `<div class="tabs sm-levels">${lvs.map(l => `<button type="button" class="${lv === l.id ? 'on' : ''}" data-action="bLevel" data-v="${esc(l.id)}">${esc(l.name)}${mineOn(l.id) ? ` · ${mineOn(l.id)}` : ''}</button>`).join('')}</div>` : ''}
+    <div class="sm-scroll"><div style="width:${z * 100}%">${SeatCanvas(ev, { off, mine: sel?.seats, level: lv, preview })}</div></div>`}
     <div class="legend">${ev.ticketTypes.filter(t => used.includes(t.id)).map(t => `<span><i style="background:${tierColor(ev, t.id)}"></i>${esc(t.name)} ${money(t.price, ev.currency)}</span>`).join('')}
       <span><i style="background:#d7d4cb"></i>Unavailable</span><span><i style="background:var(--accent);box-shadow:0 0 0 2px var(--ink)"></i>Your seats</span></div>
     ${ev.seating.noSingles ? '<p class="small muted" style="margin-top:8px">Please don\'t leave a single empty seat between your seats and the next ones.</p>' : ''}</div>`;
@@ -3913,6 +3957,7 @@ const A = {
     const spot = layoutOf(ev.seating).seats.find(p => p.sec.code === el.dataset.v && !off.has(p.id) && !a.includes(p.id));
     if (!spot) return toast('That area is sold out', true); if (a.length >= 10) return toast('Maximum 10 seats per order'); a.push(spot.id); render(); },
   bLevel: el => { S.ui.bLevel = el.dataset.v; if (S.ui.pvOpen && document.querySelector('.modal .sm-buy')) A.smPreview(); else render(); },
+  seatView: el => { S.ui.seatView = el.dataset.v; if (S.ui.pvOpen && document.querySelector('.modal .sm-buy')) A.smPreview(); else render(); },
   addToCart: async () => {
     const ev = evById(S.sel.eventId), sel = S.sel, sc = selCart(ev, sel);
     if (sc.err) return toast(sc.err, true);
