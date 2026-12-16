@@ -3931,10 +3931,10 @@ function seedDemo() {
   const bowl = (n, a, b, rows, per, t0, t1, tId, level, first) => Array.from({ length: n }, (_, i) => {
     const th = (t0 + (t1 - t0) * (i + .5) / n) * Math.PI / 180, px = a * Math.cos(th), py = b * Math.sin(th);
     const W = (per - 1) * 26, bend = 12 / 100 * W * .22, cx = W / 2, cy = ((rows - 1) * 30 - bend) / 2;
-    return { id: shortId('sec_'), code: String(first + i), name: 'Section ' + (first + i), area: level === 'LL' ? 'Lower level' : 'Upper level', level, kind: 'rows',
+    return { id: shortId('sec_'), code: String(first + i), name: 'Section ' + (first + i), area: level === 'LL' ? 'Lower level' : 'Upper level', level, kind: 'rows', showName: true,
       x: Math.round(px - cx), y: Math.round(py + 60 - cy), rot: Math.round(Math.atan2(-px, py) * 180 / Math.PI), rows, seatsPerRow: per, rowStart: 'A', curve: 12, ticketTypeId: tId };
   });
-  const floorBlock = (code, name, x, y, rot, rows) => ({ id: shortId('sec_'), code, name, area: 'Floor', level: 'FL', kind: 'rows', x, y, rot, rows, seatsPerRow: 18, rowStart: 'A', ticketTypeId: floorTT.id });
+  const floorBlock = (code, name, x, y, rot, rows) => ({ id: shortId('sec_'), code, name, area: 'Floor', level: 'FL', kind: 'rows', showName: true, x, y, rot, rows, seatsPerRow: 18, rowStart: 'A', ticketTypeId: floorTT.id });
   const ev9 = mk({ slug: 'midnight-skyline-arena-tour', name: 'Midnight Skyline Arena Tour', category: 'Concert', start: day(33, 20, 0), end: day(33, 23, 0), doors: '6:30 PM',
     summary: 'The arena show — pick your seat in 3D and see your view before you buy.', venue: 'Harborview Arena', address: '1 Arena Plaza, Newark, NJ 07102',
     description: 'A full arena production with a 360° light show.\n\nEvery seat is reserved except the floor standing pit. Use the 3D view to fly around the arena and see the stage from any seat.',

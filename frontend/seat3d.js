@@ -111,12 +111,12 @@
     floor.rotation.x = -Math.PI / 2; floor.scale.set(rx * 1.05, rz * 1.05, 1); floor.position.set(b.cx, 0, b.cz); sc.add(floor);
     const wall = new T.Mesh(new T.CylinderGeometry(1, 1, H, 72, 1, true), new T.MeshStandardMaterial({ color: 0x0b0e15, roughness: .9, side: T.BackSide }));
     wall.scale.set(rx, 1, rz); wall.position.set(b.cx, H / 2, b.cz); sc.add(wall);
-    const ceil = new T.Mesh(new T.CircleGeometry(1, 72), new T.MeshStandardMaterial({ color: 0x07090e, roughness: 1, side: T.DoubleSide }));
+    const ceil = new T.Mesh(new T.CircleGeometry(1, 72), new T.MeshStandardMaterial({ color: 0x07090e, roughness: 1 }));   // faces down only: the overview camera looks in through the roof
     ceil.rotation.x = Math.PI / 2; ceil.scale.set(rx, rz, 1); ceil.position.set(b.cx, H, b.cz); sc.add(ceil);
     { const step = Math.max(4, b.span / 14), pts = [];
       for (let x = b.x0 - 2; x <= b.x1 + 2; x += step) for (let z = b.z0 - 2; z <= b.z1 + 2; z += step)
         if (((x - b.cx) / rx) ** 2 + ((z - b.cz) / rz) ** 2 < .9) pts.push([x, z]);
-      const dots = new T.InstancedMesh(new T.BoxGeometry(.9, .08, .9), new T.MeshBasicMaterial({ color: 0xfff3d6 }), pts.length);
+      const dots = new T.InstancedMesh(new T.PlaneGeometry(.9, .9).rotateX(Math.PI / 2), new T.MeshBasicMaterial({ color: 0xfff3d6 }), pts.length);
       pts.forEach(([x, z], i) => { V.tmp.position.set(x, H - .05, z); V.tmp.rotation.set(0, 0, 0); V.tmp.scale.set(1, 1, 1); V.tmp.updateMatrix(); dots.setMatrixAt(i, V.tmp.matrix); });
       sc.add(dots); }
 
