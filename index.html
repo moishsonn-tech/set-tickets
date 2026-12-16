@@ -429,6 +429,29 @@ body.scan-mode{background:#000}
 /* seat maps (buyer + designer) */
 .sm{width:100%;height:auto;display:block;user-select:none;-webkit-user-select:none}
 .sm-buy .sm{max-height:72vh}
+/* 3D seat map (seat3d.js) */
+.sm-mode{margin:0}
+.s3d{position:relative;height:min(68vh,620px);min-height:380px;border-radius:14px;overflow:hidden;background:#05070d;color:#fff;touch-action:none;user-select:none;-webkit-user-select:none}
+.s3d-gl,.s3d-gl canvas{position:absolute;inset:0;width:100%;height:100%;display:block}
+.s3d-labels{position:absolute;inset:0;pointer-events:none;overflow:hidden}
+.s3d-chip{position:absolute;left:0;top:0;pointer-events:auto;display:flex;flex-direction:column;align-items:center;gap:1px;padding:4px 9px;border-radius:9px;border:1px solid rgba(255,255,255,.16);
+  background:rgba(5,9,20,.72);backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px);color:#fff;font-size:11px;line-height:1.15;white-space:nowrap;cursor:pointer;transition:background .15s}
+.s3d-chip b{font-weight:700;letter-spacing:.02em}.s3d-chip span{color:var(--accent);font-weight:600;font-size:10.5px}
+.s3d-chip:hover{background:rgba(20,35,58,.92)}.s3d-chip.out span{color:var(--mut)}.s3d-chip.mine{border-color:var(--accent)}
+.s3d-tip{position:absolute;left:0;top:0;pointer-events:none;background:rgba(5,9,20,.9);border:1px solid rgba(255,255,255,.14);border-radius:8px;padding:6px 9px;font-size:12px;line-height:1.35;max-width:240px}
+.s3d-fade{position:absolute;inset:0;background:#000;pointer-events:none;opacity:1}.s3d-fade.off{opacity:0;transition:opacity 1.6s ease}
+.s3d-top{position:absolute;top:10px;right:10px;display:flex;gap:6px}
+.s3d-btn{border:1px solid rgba(255,255,255,.18);background:rgba(5,9,20,.65);color:#fff;border-radius:999px;padding:6px 12px;font-size:12px;font-weight:600;cursor:pointer;backdrop-filter:blur(6px)}
+.s3d-btn:hover{background:rgba(20,35,58,.9)}
+.s3d-msg{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:var(--mut);font-size:13px}.s3d-msg[hidden]{display:none}
+.s3d-bar{position:absolute;left:10px;right:10px;bottom:calc(10px + var(--safe-b));display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;
+  padding:10px 12px;border-radius:14px;background:rgba(5,9,20,.82);border:1px solid rgba(255,255,255,.12);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px)}
+.s3d-info{display:flex;flex-direction:column;min-width:0}.s3d-info b{font-size:14px}.s3d-info small{color:var(--mut);font-size:12px}
+.s3d-acts{display:flex;gap:8px;align-items:center;margin-left:auto}
+.s3d .btn-ghost{color:#fff;border-color:rgba(255,255,255,.25);background:transparent}
+.s3d-full{position:fixed;inset:0;height:auto;min-height:0;border-radius:0;z-index:1000}
+body.s3d-lock{overflow:hidden}
+@media (max-width:640px){.s3d{height:64vh}.s3d-info small{font-size:11px}.s3d-bar{left:6px;right:6px}}
 .sm-scroll{overflow:auto;border-radius:14px;background:#fbfaf7;border:1px solid var(--line);padding:8px}
 .sm-stage rect{fill:var(--ink)}.sm-stage text{fill:#fff;font:700 13px Inter,sans-serif;letter-spacing:.2em;text-anchor:middle}
 .sm-name{font:700 12px Inter,sans-serif;fill:var(--text-2);text-anchor:middle;letter-spacing:.04em}
@@ -691,6 +714,8 @@ tr.op-cur td{background:#fff8e1}tr.dimrow td{opacity:.55}
 <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.min.js" defer></script>
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.min.js"></script>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"}}</script>
+<script src="seat3d.js"></script>
 <script src="config.js"></script>
 <script src="mailtpl.js"></script>
 <script src="xlsx.js"></script>

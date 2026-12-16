@@ -1054,7 +1054,7 @@ function walletCard(ev, t, o) {
 }
 const walletUrl = (kind, orderId, key, ticketId) => (CFG.supabaseUrl || '') + `/functions/v1/wallet?kind=${kind}&o=${encodeURIComponent(orderId)}&k=${encodeURIComponent(key)}&t=${encodeURIComponent(ticketId)}`;
 
-const DEMO_KEY = 'set_demo_v15';
+const DEMO_KEY = 'set_demo_v16';
 const Demo = {
   st: null,
   load() {
@@ -3924,7 +3924,32 @@ function seedDemo() {
     policies: 'Clear bags only. No outside food or drink.',
     emails: { confirmation: '', reminders: [], confirm: { subject: 'You\'re going to Skyline Summer Fest!', header: 'See you on the rooftop', instructions: 'Show the QR code at the Pier 17 entrance. Have your photo ID ready.',
       venue: 'Enter from South St; the rooftop lift is on the left. Doors 2:30 PM.', sponsor: 'Presented with Harbor Brewing Co.', contact: 'Questions? Reply to this email or write to fest@skyline.example.', policies: true } } });
-  const events = [ev1, ev2, ev3, ev4, ev5, ev6, ev7, ev8]; ev7.box_office_id = bo1.id; ev8.box_office_id = bo1.id;
+  // 3D seat map showcase: an arena — standing pit + floor blocks, and a lower and an upper bowl wrapping three sides of the stage
+  const pitTT = tt('Floor standing', 12500, 0, { desc: 'Standing pit right in front of the stage', group: 'Floor' }), floorTT = tt('Floor seats', 18500, 0, { group: 'Floor' });
+  const lowerTT = tt('Lower level', 9500, 0, { group: 'Bowl' }), upperTT = tt('Upper level', 5500, 0, { group: 'Bowl', phases: [{ id: shortId('ph_'), label: 'Early bird', price: 4500, from: '', until: day(14, 23, 59), upTo: 0 }] });
+  // n sections round an ellipse (centre 0,60), each turned to face the middle; angles in degrees, 90 = the far end from the stage
+  const bowl = (n, a, b, rows, per, t0, t1, tId, level, first) => Array.from({ length: n }, (_, i) => {
+    const th = (t0 + (t1 - t0) * (i + .5) / n) * Math.PI / 180, px = a * Math.cos(th), py = b * Math.sin(th);
+    const W = (per - 1) * 26, bend = 12 / 100 * W * .22, cx = W / 2, cy = ((rows - 1) * 30 - bend) / 2;
+    return { id: shortId('sec_'), code: String(first + i), name: 'Section ' + (first + i), area: level === 'LL' ? 'Lower level' : 'Upper level', level, kind: 'rows',
+      x: Math.round(px - cx), y: Math.round(py + 60 - cy), rot: Math.round(Math.atan2(-px, py) * 180 / Math.PI), rows, seatsPerRow: per, rowStart: 'A', curve: 12, ticketTypeId: tId };
+  });
+  const floorBlock = (code, name, x, y, rot, rows) => ({ id: shortId('sec_'), code, name, area: 'Floor', level: 'FL', kind: 'rows', x, y, rot, rows, seatsPerRow: 18, rowStart: 'A', ticketTypeId: floorTT.id });
+  const ev9 = mk({ slug: 'midnight-skyline-arena-tour', name: 'Midnight Skyline Arena Tour', category: 'Concert', start: day(33, 20, 0), end: day(33, 23, 0), doors: '6:30 PM',
+    summary: 'The arena show — pick your seat in 3D and see your view before you buy.', venue: 'Harborview Arena', address: '1 Arena Plaza, Newark, NJ 07102',
+    description: 'A full arena production with a 360° light show.\n\nEvery seat is reserved except the floor standing pit. Use the 3D view to fly around the arena and see the stage from any seat.',
+    ticketTypes: [pitTT, floorTT, lowerTT, upperTT],
+    seating: { enabled: true, stage: { x: -300, y: -800, w: 600, h: 120, label: 'STAGE', level: 'FL' }, prices: {},
+      levels: [{ id: 'FL', name: 'Floor' }, { id: 'LL', name: 'Lower level' }, { id: 'UL', name: 'Upper level' }],
+      sections: [
+        { id: shortId('sec_'), code: 'PIT', name: 'Standing pit', area: 'Floor', level: 'FL', kind: 'ga', x: -280, y: -640, rot: 0, capacity: 400, w: 560, h: 220, ticketTypeId: pitTT.id },
+        floorBlock('FA', 'Floor A', -703, -360, 6, 12), floorBlock('FB', 'Floor B', -221, -370, 0, 12), floorBlock('FC', 'Floor C', 261, -360, -6, 12),
+        floorBlock('FD', 'Floor D', -703, 40, 4, 10), floorBlock('FE', 'Floor E', -221, 30, 0, 10), floorBlock('FF', 'Floor F', 261, 40, -4, 10),
+        ...bowl(12, 1000, 860, 10, 12, -38, 218, lowerTT.id, 'LL', 101),
+        ...bowl(16, 1480, 1320, 10, 14, -40, 220, upperTT.id, 'UL', 201)] } });
+  Object.assign(ev9.seating, seatDerive(ev9.seating));
+  ev9.entrances = [{ id: 'en_main', name: 'Main entrance', ticketTypeIds: [], areas: [] }];
+  const events = [ev1, ev2, ev3, ev4, ev5, ev6, ev7, ev8, ev9]; ev7.box_office_id = bo1.id; ev8.box_office_id = bo1.id; ev9.box_office_id = bo1.id;
   // Final additions sample set-up: Skyline sells gift cards, two membership plans, payment plans; customers may manage their own tickets there
   bo1.settings.gifts = { ...GIFT_DEFAULT, on: true };
   bo1.settings.passPlans = [
