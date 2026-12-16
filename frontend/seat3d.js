@@ -1,19 +1,26 @@
 /* SET 3D seat map — a WebGL view of an event's seat map, built from the same layout the 2D map uses (layoutOf in app.js).
-   Buyers fly into the venue, orbit it, tap a section or seat to see the view from that seat, and pick it from there.
+   Buyers drop in from above the venue, orbit it, tap a section or seat to see the view from that seat, and pick it from there.
    The viewer is ONE persistent element: render() rebuilds the page, hydrate() moves this element into the new slot, so the
    camera, scene and WebGL context survive every re-render. three.js loads on first use (import map in index.html).
    Seat state (taken / yours) and picking stay in app.js — this file only draws and calls back:
-     Seat3D.show(slotEl, model, states, handlers)   states = {off:Set, mine:Set, preview}   handlers = {pick(id), pickGa(code), money(cents), fail()} */
+     Seat3D.show(slotEl, model, states, handlers)   states = {off:Set, mine:Set, preview}   handlers = {pick(id), pickGa(code), money(cents), fail()}
+   Look: PBR materials lit by a room environment, soft shadows (computers only; baked once, not every frame), bloom on the LED
+   screens / ribbon boards / fixtures, haze beams, an animated LED wall, and people in every seat that is already taken. */
 (function () {
   'use strict';
   const M = 0.5 / 26;                       // metres per map unit (one seat is 26 units wide)
   const EYE = 1.15, GOLD = 0xf4cd5e;
-  let T = null, OC = null, loading = null, V = null;
-  const load = () => loading ||= Promise.all([import('three'), import('three/addons/controls/OrbitControls.js')])
-    .then(([t, o]) => { T = t; OC = o.OrbitControls; });
+  let T = null, X = {}, loading = null, V = null;
+  const load = () => loading ||= Promise.all([import('three'), import('three/addons/controls/OrbitControls.js'), import('three/addons/environments/RoomEnvironment.js'),
+    import('three/addons/utils/BufferGeometryUtils.js'), import('three/addons/postprocessing/EffectComposer.js'), import('three/addons/postprocessing/RenderPass.js'),
+    import('three/addons/postprocessing/UnrealBloomPass.js'), import('three/addons/postprocessing/OutputPass.js')])
+    .then(([t, oc, re, bgu, ec, rp, ub, op]) => { T = t; X = { OC: oc.OrbitControls, Room: re.RoomEnvironment, merge: bgu.mergeGeometries, EC: ec.EffectComposer, RP: rp.RenderPass, Bloom: ub.UnrealBloomPass, Out: op.OutputPass }; });
   const reduced = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const phone = () => matchMedia('(pointer: coarse)').matches;
   const ease = k => k < .5 ? 4 * k * k * k : 1 - Math.pow(-2 * k + 2, 3) / 2;
+  const easeOut = k => 1 - Math.pow(1 - k, 3);
   const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const rnd = s => { let h = 2166136261; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); } return ((h >>> 0) % 10000) / 10000; };   // stable 0..1 per string
 
   // ── public ──────────────────────────────────────────────────────────────
   window.Seat3D = {
@@ -32,12 +39,12 @@
   function makeHost() {
     const host = document.createElement('div');
     host.className = 's3d';
-    host.innerHTML = `<div class="s3d-gl"></div><div class="s3d-labels"></div><div class="s3d-tip" hidden></div><div class="s3d-fade off"></div>
+    host.innerHTML = `<div class="s3d-gl"></div><div class="s3d-labels"></div><div class="s3d-tip" hidden></div><div class="s3d-fade" style="opacity:0"></div>
       <div class="s3d-top"><button type="button" class="s3d-btn" data-s3d="replay" title="Replay fly-in">▶︎ Fly in</button>
         <button type="button" class="s3d-btn" data-s3d="full" title="Full screen">⤢</button></div>
       <div class="s3d-msg">Loading 3D venue…</div><div class="s3d-bar"></div>`;
     const v = { host, gl: host.querySelector('.s3d-gl'), labelsEl: host.querySelector('.s3d-labels'), tip: host.querySelector('.s3d-tip'),
-      fade: host.querySelector('.s3d-fade'), msg: host.querySelector('.s3d-msg'), barEl: host.querySelector('.s3d-bar'), mode: 'orbit', raf: 0 };
+      fade: host.querySelector('.s3d-fade'), msg: host.querySelector('.s3d-msg'), barEl: host.querySelector('.s3d-bar'), mode: 'orbit', raf: 0, frame: 0 };
     host.addEventListener('click', e => { const b = e.target.closest('[data-s3d]'); if (!b) return; e.stopPropagation(); act(b.dataset.s3d, b.dataset.v); });
     return v;
   }
@@ -54,7 +61,7 @@
     requestAnimationFrame(resize); bar();
   }
 
-  // ── scene ───────────────────────────────────────────────────────────────
+  // ── renderer + scene ────────────────────────────────────────────────────
   async function build() {
     const model = V.model, key = V.key;
     V.msg.hidden = false; V.msg.textContent = 'Loading 3D venue…';
@@ -62,35 +69,50 @@
     catch (e) { V.msg.textContent = '3D view could not load. Check your connection.'; return V.h.fail?.(); }
     if (key !== V.key) return;                       // another event was opened meanwhile
     if (!V.renderer) {
-      try {
-        V.renderer = new T.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
-      } catch (e) { V.msg.textContent = '3D view is not available on this device.'; return V.h.fail?.(); }
-      V.renderer.setPixelRatio(Math.min(devicePixelRatio || 1, 2));
-      V.renderer.toneMapping = T.ACESFilmicToneMapping; V.renderer.toneMappingExposure = 1.1;
+      try { V.renderer = new T.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' }); }
+      catch (e) { V.msg.textContent = '3D view is not available on this device.'; return V.h.fail?.(); }
+      V.hi = !phone() && (navigator.hardwareConcurrency || 4) >= 4;
+      V.renderer.setPixelRatio(Math.min(devicePixelRatio || 1, V.hi ? 2 : 1.5));
+      V.renderer.toneMapping = T.ACESFilmicToneMapping; V.renderer.toneMappingExposure = 1.05;
+      V.renderer.shadowMap.enabled = V.hi; V.renderer.shadowMap.type = T.PCFSoftShadowMap; V.renderer.shadowMap.autoUpdate = false;
       V.gl.appendChild(V.renderer.domElement);
-      V.camera = new T.PerspectiveCamera(55, 1, .1, 2000);
-      V.controls = new OC(V.camera, V.renderer.domElement);
+      V.camera = new T.PerspectiveCamera(55, 1, .1, 3000);
+      V.controls = new X.OC(V.camera, V.renderer.domElement);
       Object.assign(V.controls, { enableDamping: true, dampingFactor: .08, maxPolarAngle: 1.42, screenSpacePanning: false, rotateSpeed: .6 });
       V.ray = new T.Raycaster(); V.v2 = new T.Vector2(); V.tmp = new T.Object3D(); V.c = new T.Color();
+      const pm = new T.PMREMGenerator(V.renderer); V.env = pm.fromScene(new X.Room(), .04).texture; pm.dispose();
+      V.composer = new X.EC(V.renderer); V.rpass = new X.RP(new T.Scene(), V.camera); V.composer.addPass(V.rpass);
+      V.bloom = new X.Bloom(new T.Vector2(256, 256), .75, .55, .8); V.composer.addPass(V.bloom); V.composer.addPass(new X.Out());
       pointer(); new ResizeObserver(resize).observe(V.host);
     }
     if (V.scene) dispose(V.scene);
-    V.scene = scene(model);
+    V.crowdSig = null;
+    V.scene = scene(model); V.rpass.scene = V.scene;
     V.msg.hidden = true; resize(); paint(); labels(); bar();
+    V.renderer.shadowMap.needsUpdate = true;
     V.mode = 'orbit'; V.cur = null;
     if (!reduced() && !V.introSeen?.[key]) { (V.introSeen ||= {})[key] = 1; intro(); } else toOverview(true);
     if (!V.raf) loop();
   }
   function dispose(sc) {
-    sc.traverse(o => { o.geometry?.dispose?.(); const m = o.material; (Array.isArray(m) ? m : m ? [m] : []).forEach(x => { x.map?.dispose?.(); x.dispose?.(); }); });
+    sc.traverse(o => { o.geometry?.dispose?.(); const m = o.material; (Array.isArray(m) ? m : m ? [m] : []).forEach(x => { x.map?.dispose?.(); x.alphaMap?.dispose?.(); x.dispose?.(); }); });
   }
+  const shade = (m, cast = true, recv = true) => { m.castShadow = cast; m.receiveShadow = recv; return m; };
+  const std = (color, rough = .7, metal = 0, extra = {}) => new T.MeshStandardMaterial({ color, roughness: rough, metalness: metal, ...extra });
+  // one geometry from boxes [w,h,d, x,y,z, grey, rotX]; the grey goes into vertex colours so one instance colour tints it all
+  function boxes(parts) {
+    return X.merge(parts.map(([w, h, d, x, y, z, g, rx]) => {
+      const b = new T.BoxGeometry(w, h, d); if (rx) b.rotateX(rx); b.translate(x, y, z);
+      const n = b.attributes.position.count, col = new Float32Array(n * 3).fill(g); b.setAttribute('color', new T.BufferAttribute(col, 3)); return b;
+    }));
+  }
+  function place(mesh, i, x, y, z, yaw, sx = 1, sy = 1, sz = 1) { V.tmp.position.set(x, y, z); V.tmp.rotation.set(0, yaw, 0); V.tmp.scale.set(sx, sy, sz); V.tmp.updateMatrix(); mesh.setMatrixAt(i, V.tmp.matrix); }
 
   function scene(model) {
     const sc = new T.Scene(), seats = model.seats.filter(s => !s.ga);
-    sc.background = new T.Color(0x05070d);
-    // venue size from every seat + the stage
+    sc.background = new T.Color(0x04060b); sc.environment = V.env; sc.environmentIntensity = .35;
     const xs = seats.map(s => s.x), zs = seats.map(s => s.y), st = model.stage;
-    if (model.ga.length) model.ga.forEach(g => g.corners.forEach(([x, y]) => { xs.push(x); zs.push(y); }));
+    model.ga.forEach(g => g.corners.forEach(([x, y]) => { xs.push(x); zs.push(y); }));
     if (st) { xs.push(+st.x, +st.x + +st.w); zs.push(+st.y, +st.y + +st.h); }
     if (!xs.length) { xs.push(-200, 200); zs.push(-150, 150); }
     const b = { x0: Math.min(...xs) * M, x1: Math.max(...xs) * M, z0: Math.min(...zs) * M, z1: Math.max(...zs) * M };
@@ -98,108 +120,140 @@
     V.b = b;
     heights(model);
     const top = Math.max(2, ...seats.map(s => s.e));
-    sc.fog = new T.Fog(0x05070d, b.span * .9, b.span * 3.2);
+    sc.fog = new T.FogExp2(0x05070d, 1.1 / (b.span * 3));
 
-    // light
-    sc.add(new T.HemisphereLight(0x9fb0d0, 0x0a0a10, .75));
-    const sun = new T.DirectionalLight(0xffffff, .9); sun.position.set(b.cx + b.span * .2, top + b.span * .8, b.cz + b.span * .4); sc.add(sun);
-    sc.add(new T.AmbientLight(0xffffff, .18));
+    // house light (dimmed, cool) + a key light from the rig that casts the shadows
+    sc.add(new T.HemisphereLight(0xaabbdd, 0x0b0b12, .55));
+    const key = new T.DirectionalLight(0xfff1dc, 1.15); key.position.set(b.cx + b.span * .15, top + b.span * .9, b.cz + b.span * .25); key.target.position.set(b.cx, 0, b.cz);
+    if (V.hi) { key.castShadow = true; key.shadow.mapSize.set(2048, 2048); const s = key.shadow.camera, r = b.span * .62; Object.assign(s, { left: -r, right: r, top: r, bottom: -r, near: 1, far: top + b.span * 2.5 }); key.shadow.bias = -.0004; key.shadow.normalBias = .03; key.shadow.radius = 3; }
+    sc.add(key, key.target);
 
-    // room: floor, walls, ceiling with light dots
-    const rx = (b.x1 - b.x0) / 2 + 5, rz = (b.z1 - b.z0) / 2 + 5, H = top + 12;
-    const floor = new T.Mesh(new T.CircleGeometry(1, 72), new T.MeshStandardMaterial({ color: 0x0d1118, roughness: .55, metalness: .1 }));
+    // room: glossy floor, walls, ceiling with house-light cans
+    const rx = (b.x1 - b.x0) / 2 + 6, rz = (b.z1 - b.z0) / 2 + 6, H = top + 13;
+    const floor = shade(new T.Mesh(new T.CircleGeometry(1, 96), std(0x15181f, .38, .15)), false, true);
     floor.rotation.x = -Math.PI / 2; floor.scale.set(rx * 1.05, rz * 1.05, 1); floor.position.set(b.cx, 0, b.cz); sc.add(floor);
-    const wall = new T.Mesh(new T.CylinderGeometry(1, 1, H, 72, 1, true), new T.MeshStandardMaterial({ color: 0x0b0e15, roughness: .9, side: T.BackSide }));
-    wall.scale.set(rx, 1, rz); wall.position.set(b.cx, H / 2, b.cz); sc.add(wall);
-    const ceil = new T.Mesh(new T.CircleGeometry(1, 72), new T.MeshStandardMaterial({ color: 0x07090e, roughness: 1 }));   // faces down only: the overview camera looks in through the roof
-    ceil.rotation.x = Math.PI / 2; ceil.scale.set(rx, rz, 1); ceil.position.set(b.cx, H, b.cz); sc.add(ceil);
-    { const step = Math.max(4, b.span / 14), pts = [];
-      for (let x = b.x0 - 2; x <= b.x1 + 2; x += step) for (let z = b.z0 - 2; z <= b.z1 + 2; z += step)
-        if (((x - b.cx) / rx) ** 2 + ((z - b.cz) / rz) ** 2 < .9) pts.push([x, z]);
-      const dots = new T.InstancedMesh(new T.PlaneGeometry(.9, .9).rotateX(Math.PI / 2), new T.MeshBasicMaterial({ color: 0xfff3d6 }), pts.length);
-      pts.forEach(([x, z], i) => { V.tmp.position.set(x, H - .05, z); V.tmp.rotation.set(0, 0, 0); V.tmp.scale.set(1, 1, 1); V.tmp.updateMatrix(); dots.setMatrixAt(i, V.tmp.matrix); });
-      sc.add(dots); }
+    const wall = new T.Mesh(new T.CylinderGeometry(1, 1, H, 96, 1, true), std(0x0d1017, .92, 0, { side: T.BackSide })); wall.scale.set(rx, 1, rz); wall.position.set(b.cx, H / 2, b.cz); sc.add(wall);
+    const ring = new T.Mesh(new T.CylinderGeometry(1, 1, .5, 96, 1, true), new T.MeshBasicMaterial({ color: 0x3a2a6a, side: T.BackSide, toneMapped: false }));
+    ring.scale.set(rx * .995, 1, rz * .995); ring.position.set(b.cx, top + 3.2, b.cz); sc.add(ring);
+    const ceil = new T.Mesh(new T.CircleGeometry(1, 96), std(0x07090e, 1)); ceil.rotation.x = Math.PI / 2; ceil.scale.set(rx, rz, 1); ceil.position.set(b.cx, H, b.cz); sc.add(ceil);   // faces down only: the overview camera looks in through the roof
+    { const step = Math.max(4, b.span / 16), pts = [];
+      for (let x = b.x0 - 2; x <= b.x1 + 2; x += step) for (let z = b.z0 - 2; z <= b.z1 + 2; z += step) if (((x - b.cx) / rx) ** 2 + ((z - b.cz) / rz) ** 2 < .9) pts.push([x, z]);
+      const cans = new T.InstancedMesh(new T.CircleGeometry(.35, 12).rotateX(Math.PI / 2), new T.MeshBasicMaterial({ color: 0xffe6b8, toneMapped: false }), pts.length);
+      pts.forEach(([x, z], i) => place(cans, i, x, H - .05, z, 0)); sc.add(cans); }
 
-    // stage, LED screen, truss, beams
-    V.look0 = new T.Vector3(b.cx, 1.5, b.cz);
+    // stage
+    V.look0 = new T.Vector3(b.cx, 1.5, b.cz); V.screens = []; V.beams = []; V.fixtures = [];
     const aud = seats.length ? { x: seats.reduce((a, s) => a + s.x, 0) / seats.length * M, z: seats.reduce((a, s) => a + s.y, 0) / seats.length * M } : { x: b.cx, z: b.cz + 5 };
-    if (st) {
-      const sw = +st.w * M, sd = +st.h * M, sx = (+st.x + +st.w / 2) * M, sz = (+st.y + +st.h / 2) * M;
-      // the stage is an upright rectangle on the map; the audience is on the side its seats are (snapped to an axis)
-      const dx = aud.x - sx, dz = aud.z - sz, d = Math.abs(dx) > Math.abs(dz) ? new T.Vector2(Math.sign(dx), 0) : new T.Vector2(0, Math.sign(dz) || 1);
-      const front = d.y ? sw : sd, deep = d.y ? sd : sw;
-      const stage = new T.Mesh(new T.BoxGeometry(sw, 1.3, sd), new T.MeshStandardMaterial({ color: 0x15171e, roughness: .4, metalness: .3 }));
-      stage.position.set(sx, .65, sz); sc.add(stage);
-      const edge = new T.Mesh(new T.BoxGeometry(front, .06, .06), new T.MeshBasicMaterial({ color: GOLD })); edge.position.set(sx + d.x * (deep / 2 + .03), 1.3, sz + d.y * (deep / 2 + .03)); edge.rotation.y = Math.atan2(d.x, d.y); sc.add(edge);
-      const scrW = Math.min(front * 1.05, 26), scrH = scrW * .42, back = deep / 2 + .6;
-      const scr = new T.Mesh(new T.PlaneGeometry(scrW, scrH), new T.MeshBasicMaterial({ map: screenTex(model), toneMapped: false }));
-      scr.position.set(sx - d.x * back, 1.3 + 1.2 + scrH / 2, sz - d.y * back); scr.rotation.y = Math.atan2(d.x, d.y); sc.add(scr);
-      const side = new T.Vector2(d.y, -d.x);
-      [-1, 1].forEach(k => { const w2 = scrW * .32, s2 = new T.Mesh(new T.PlaneGeometry(w2, w2 * 1.35), new T.MeshBasicMaterial({ map: screenTex(model, true), toneMapped: false }));
-        s2.position.set(sx + side.x * k * (scrW / 2 + w2 * .8) - d.x * (back - .3), 1.3 + 1.6 + w2 * .67, sz + side.y * k * (scrW / 2 + w2 * .8) - d.y * (back - .3)); s2.rotation.y = Math.atan2(d.x, d.y) - k * .25; sc.add(s2); });
-      const trussY = 1.3 + 1.2 + scrH + 2.2;
-      const truss = new T.Mesh(new T.BoxGeometry(front * 1.1, .35, .35), new T.MeshStandardMaterial({ color: 0x2a2d35, metalness: .6, roughness: .4 }));
-      truss.position.set(sx + d.x * deep * .2, trussY, sz + d.y * deep * .2); truss.rotation.y = Math.atan2(d.x, d.y); sc.add(truss);
-      V.beams = [];
-      const beamMat = c => new T.MeshBasicMaterial({ color: c, transparent: true, opacity: .1, blending: T.AdditiveBlending, depthWrite: false, side: T.DoubleSide });
-      for (let i = 0; i < 8; i++) {
-        const len = trussY + 4, cone = new T.Mesh(new T.ConeGeometry(len * .16, len, 24, 1, true), beamMat(i % 2 ? 0xff4fd8 : 0xfff0c2));
-        cone.geometry.translate(0, -len / 2, 0);
-        const pivot = new T.Object3D(), t = (i / 7 - .5) * front;
-        pivot.position.set(truss.position.x + side.x * t, trussY, truss.position.z + side.y * t); pivot.add(cone); sc.add(pivot);
-        pivot.userData = { ph: i * .9, base: Math.atan2(d.x, d.y) }; V.beams.push(pivot);
-      }
-      const pl = new T.PointLight(0xff4fd8, 60, b.span, 1.6); pl.position.set(sx, trussY, sz); sc.add(pl);
-      const pl2 = new T.PointLight(GOLD, 40, b.span, 1.6); pl2.position.set(sx + d.x * deep, 4, sz + d.y * deep); sc.add(pl2);
-      V.look0.set(scr.position.x, scr.position.y - scrH * .25, scr.position.z);
-      V.stageInfo = { sx, sz, d, sd: deep };
-    } else V.stageInfo = { sx: b.cx, sz: b.z0, d: new T.Vector2(0, 1), sd: 0 };
+    if (st) stageRig(sc, model, aud, b);
+    else V.stageInfo = { sx: b.cx, sz: b.z0, d: new T.Vector2(0, 1), sd: 0 };
 
-    // seats: cushion + back (two instanced meshes sharing matrices), risers under raised seats
+    // seats: one merged chair (pedestal, cushion, tilted back, arms) instanced; concrete risers with lighter step nosings
     const n = seats.length;
-    const cushion = new T.InstancedMesh(new T.BoxGeometry(.46, .1, .42).translate(0, .42, 0), new T.MeshStandardMaterial({ roughness: .62 }), n);
-    const back = new T.InstancedMesh(new T.BoxGeometry(.46, .52, .07).translate(0, .7, .2), new T.MeshStandardMaterial({ roughness: .62 }), n);
-    const risers = seats.filter(s => s.e > .05);
-    const riser = new T.InstancedMesh(new T.BoxGeometry(1, 1, 1).translate(0, -.5, 0), new T.MeshStandardMaterial({ color: 0x3a3f4a, roughness: .95 }), Math.max(1, risers.length));
+    const chair = boxes([[.07, .4, .07, 0, .2, .06, .18], [.45, .08, .42, 0, .44, -.02, 1], [.45, .1, .4, 0, .4, -.02, .55], [.45, .5, .055, 0, .72, .21, .9, -.12],
+      [.45, .44, .03, 0, .7, .245, .35, -.12], [.045, .045, .36, .245, .62, .02, .28], [.045, .045, .36, -.245, .62, .02, .28], [.035, .2, .035, .245, .52, .17, .22], [.035, .2, .035, -.245, .52, .17, .22]]);
+    const seatMesh = shade(new T.InstancedMesh(chair, new T.MeshStandardMaterial({ vertexColors: true, roughness: .82, metalness: 0 }), Math.max(1, n)));
+    const raised = seats.filter(s => s.e > .05);
+    const riser = shade(new T.InstancedMesh(new T.BoxGeometry(1, 1, 1).translate(0, -.5, 0), std(0x40444d, .95), Math.max(1, raised.length)), true, true);
+    const nose = new T.InstancedMesh(new T.BoxGeometry(1, .035, .06), std(0x9da3ad, .6), Math.max(1, raised.length));
     V.idx = new Map(); V.seatAt = seats;
-    seats.forEach((s, i) => {
-      V.tmp.position.set(s.x * M, s.e, s.y * M); V.tmp.rotation.set(0, s.yaw, 0); V.tmp.scale.set(1, 1, 1); V.tmp.updateMatrix();
-      cushion.setMatrixAt(i, V.tmp.matrix); back.setMatrixAt(i, V.tmp.matrix); V.idx.set(s.id, i);
+    seats.forEach((s, i) => { place(seatMesh, i, s.x * M, s.e, s.y * M, s.yaw); V.idx.set(s.id, i); });
+    raised.forEach((s, i) => {
+      const fx = -Math.sin(s.yaw), fz = -Math.cos(s.yaw), h = s.e - s.floor;
+      place(riser, i, s.x * M, s.e, s.y * M, s.yaw, s.gw * M, Math.max(.05, h), s.rg * M);
+      place(nose, i, s.x * M + fx * s.rg * M / 2, s.e, s.y * M + fz * s.rg * M / 2, s.yaw, s.gw * M, 1, 1);
     });
-    risers.forEach((s, i) => {
-      const h = s.e - s.floor; V.tmp.position.set(s.x * M, s.e, s.y * M); V.tmp.rotation.set(0, s.yaw, 0);
-      V.tmp.scale.set(s.gw * M, Math.max(.05, h), s.rg * M); V.tmp.updateMatrix(); riser.setMatrixAt(i, V.tmp.matrix);
-    });
-    riser.count = risers.length; sc.add(riser, cushion, back);
-    V.seatMeshes = [cushion, back];
+    seatMesh.count = n; riser.count = raised.length; nose.count = raised.length; sc.add(riser, nose, seatMesh);
+    V.seatMesh = seatMesh;
 
-    // standing areas
+    // gold pins over your seats (rebuilt in paint)
+    V.pins = new T.InstancedMesh(new T.ConeGeometry(.16, .42, 16).rotateX(Math.PI), new T.MeshBasicMaterial({ color: GOLD, toneMapped: false }), 10); V.pins.count = 0; sc.add(V.pins);
+    // the crowd: people in seats already taken + in the standing areas (rebuilt in paint when that changes)
+    V.crowd = new T.Group(); sc.add(V.crowd);
+
+    // standing areas: a barricaded pit with a rubber floor
     V.gaMeshes = model.ga.map(g => {
       const [a, b2, , d4] = g.corners, w = Math.hypot(b2[0] - a[0], b2[1] - a[1]) * M, dd = Math.hypot(d4[0] - a[0], d4[1] - a[1]) * M, ang = Math.atan2(b2[1] - a[1], b2[0] - a[0]);
       const cx = g.corners.reduce((s, p) => s + p[0], 0) / 4 * M, cz = g.corners.reduce((s, p) => s + p[1], 0) / 4 * M;
-      const m = new T.Mesh(new T.BoxGeometry(w, .14, dd), new T.MeshStandardMaterial({ color: g.color, roughness: .5, transparent: true, opacity: .85, emissive: new T.Color(g.color), emissiveIntensity: .25 }));
-      m.position.set(cx, g.e + .07, cz); m.rotation.y = -ang; m.userData.ga = g; sc.add(m);
-      const rail = new T.Mesh(new T.BoxGeometry(w + .2, .9, dd + .2), new T.MeshBasicMaterial({ color: GOLD, wireframe: true, transparent: true, opacity: .35 }));
-      rail.position.set(cx, g.e + .45, cz); rail.rotation.y = -ang; sc.add(rail);
-      g.pos = new T.Vector3(cx, g.e, cz); return m;
+      const m = shade(new T.Mesh(new T.BoxGeometry(w, .06, dd), std(new T.Color(g.color).lerp(new T.Color(0x111111), .55), .6)), false, true);
+      m.position.set(cx, g.e + .03, cz); m.rotation.y = -ang; m.userData.ga = g; sc.add(m);
+      const rail = new T.Group(); rail.position.set(cx, g.e, cz); rail.rotation.y = -ang;
+      const railMat = std(0x8c9099, .35, .8);
+      [[w, 0, dd / 2], [w, 0, -dd / 2], [dd, Math.PI / 2, w / 2], [dd, Math.PI / 2, -w / 2]].forEach(([len, r, off]) => {
+        const bar = shade(new T.Mesh(new T.BoxGeometry(len, 1.1, .06), railMat), true, false); bar.position.set(r ? off : 0, .55, r ? 0 : off); bar.rotation.y = r; rail.add(bar); });
+      sc.add(rail);
+      g.pos = new T.Vector3(cx, g.e, cz); g.ang = ang; g.w = w; g.d = dd; return m;
     });
 
-    // ribbon boards along the front of every raised section ("EVENT · LOWER LEVEL · FROM $65")
-    const texCache = {};
+    // ribbon boards + glass/steel rail along the front of every raised section ("EVENT · LOWER LEVEL · FROM $65")
+    const texCache = {}, railMat = std(0xaeb4bd, .25, .9), glass = new T.MeshPhysicalMaterial({ color: 0x9fb6cc, roughness: .05, metalness: 0, transmission: 0, transparent: true, opacity: .18 });
     model.secs.forEach(sec => {
       const row0 = seats.filter(s => s.sec === sec.i && s.r === 0); if (!row0.length || !(row0[0].e > .5)) return;
       let L = row0[0], R = row0[0];
-      const fx = -Math.sin(row0[0].yaw), fz = -Math.cos(row0[0].yaw), sx2 = Math.cos(row0[0].yaw), sz2 = -Math.sin(row0[0].yaw);
+      const y0 = row0[0].yaw, fx = -Math.sin(y0), fz = -Math.cos(y0), sx2 = Math.cos(y0), sz2 = -Math.sin(y0);
       row0.forEach(s => { const p = s.x * sx2 + s.y * sz2; if (p < L.x * sx2 + L.y * sz2) L = s; if (p > R.x * sx2 + R.y * sz2) R = s; });
-      const off = row0[0].rg * M * .6, len = Math.hypot(R.x - L.x, R.y - L.y) * M + row0[0].gw * M;
-      const lvl = model.levels[sec.li]?.name || '', k = sec.li;
-      const tex = texCache[k] ||= ribbonTex(`${model.title} · ${lvl}${model.fromByLevel[k] ? ' · FROM ' + V.h.money(model.fromByLevel[k]) : ''}`);
+      const off = row0[0].rg * M * .62, len = Math.hypot(R.x - L.x, R.y - L.y) * M + row0[0].gw * M, k = sec.li;
+      const cx = (L.x + R.x) / 2 * M + fx * off, cz = (L.y + R.y) / 2 * M + fz * off, e = row0[0].e;
+      const tex = texCache[k] ||= ribbonTex(`${model.title} · ${model.levels[k]?.name || ''}${model.fromByLevel[k] ? ' · FROM ' + V.h.money(model.fromByLevel[k]) : ''}`);
       const t2 = tex.clone(); t2.needsUpdate = true; t2.repeat.set(Math.max(1, len / 9), 1);
       const board = new T.Mesh(new T.PlaneGeometry(len, .62), new T.MeshBasicMaterial({ map: t2, toneMapped: false }));
-      board.position.set((L.x + R.x) / 2 * M + fx * off, row0[0].e - .02, (L.y + R.y) / 2 * M + fz * off);
-      board.rotation.y = row0[0].yaw + Math.PI; sc.add(board);
+      board.position.set(cx, e - .36, cz); board.rotation.y = y0 + Math.PI; sc.add(board);
+      const bar = new T.Mesh(new T.CylinderGeometry(.025, .025, len, 6).rotateZ(Math.PI / 2), railMat); bar.position.set(cx, e + .95, cz); bar.rotation.y = y0 + Math.PI; sc.add(bar);
+      const pane = new T.Mesh(new T.PlaneGeometry(len, .9), glass); pane.position.set(cx, e + .48, cz); pane.rotation.y = y0 + Math.PI; sc.add(pane);
     });
     return sc;
+  }
+
+  // The stage rig: deck, LED lip, drum riser, wedges, line arrays, towers + two trusses with moving heads, LED wall + IMAG screens, haze beams.
+  function stageRig(sc, model, aud, b) {
+    const st = model.stage, sw = +st.w * M, sd = +st.h * M, sx = (+st.x + +st.w / 2) * M, sz = (+st.y + +st.h / 2) * M;
+    // the stage is an upright rectangle on the map; the audience is on the side its seats are (snapped to an axis)
+    const dx = aud.x - sx, dz = aud.z - sz, d = Math.abs(dx) > Math.abs(dz) ? new T.Vector2(Math.sign(dx), 0) : new T.Vector2(0, Math.sign(dz) || 1);
+    const front = d.y ? sw : sd, deep = d.y ? sd : sw, yaw = Math.atan2(d.x, d.y), side = new T.Vector2(d.y, -d.x);
+    const at = (fwd, lat, y) => new T.Vector3(sx + d.x * fwd + side.x * lat, y, sz + d.y * fwd + side.y * lat);   // stage-local → world
+    const add = (geo, mat, fwd, lat, y, cast = true) => { const m = shade(new T.Mesh(geo, mat), cast, true); m.position.copy(at(fwd, lat, y)); m.rotation.y = yaw; sc.add(m); return m; };
+    const SH = 1.5;                                             // deck height
+    add(new T.BoxGeometry(front, SH, deep), std(0x0c0d11, .9), 0, 0, SH / 2);                                          // skirt
+    add(new T.BoxGeometry(front + .1, .06, deep + .1), std(0x1a1c22, .22, .2), 0, 0, SH + .03);                          // glossy deck
+    add(new T.BoxGeometry(front, .08, .05), new T.MeshBasicMaterial({ color: GOLD, toneMapped: false }), deep / 2 + .03, 0, SH - .06, false);   // LED lip
+    add(new T.BoxGeometry(Math.min(4, front * .3), .6, Math.min(3, deep * .35)), std(0x202329, .5, .2), -deep * .22, 0, SH + .3);   // drum riser
+    for (let i = -1; i <= 1; i++) { const w = add(new T.BoxGeometry(.7, .35, .5), std(0x111215, .6), deep / 2 - .45, i * front * .25, SH + .2); w.rotation.x = .35; }   // wedges
+    const scrW = Math.min(front * 1.02, 28), scrH = scrW * .42, back = deep / 2 + .4, trussY = SH + 1 + scrH + 2.4;
+    // LED wall + IMAG side screens (canvas textures, redrawn a few times a second)
+    const mk = (w, h, kind) => { const c = document.createElement('canvas'); c.width = kind ? 384 : 1024; c.height = Math.round(c.width * h / w); const t = new T.CanvasTexture(c); t.colorSpace = T.SRGBColorSpace;
+      const s = { c, t, kind }; V.screens.push(s); drawScreen(s, 0, model); return new T.MeshBasicMaterial({ map: t, toneMapped: false }); };
+    add(new T.PlaneGeometry(scrW, scrH), mk(scrW, scrH, 0), -back, 0, SH + 1 + scrH / 2, false);
+    add(new T.BoxGeometry(scrW + .3, scrH + .3, .2), std(0x050506, .8), -back - .12, 0, SH + 1 + scrH / 2, false);
+    [-1, 1].forEach(k => { const w2 = scrW * .3, h2 = w2 * 1.3, m = add(new T.PlaneGeometry(w2, h2), mk(w2, h2, 1), -back + .6, k * (scrW / 2 + w2 * .75), SH + 1.6 + h2 / 2, false); m.rotation.y = yaw - k * .3; });
+    // towers + trusses (front and back)
+    const steel = std(0x3b3f47, .35, .85);
+    [-1, 1].forEach(k => add(new T.BoxGeometry(.45, trussY, .45), steel, deep / 2 - .3, k * (front / 2 + .4), trussY / 2));
+    [deep / 2 - .3, -deep * .1].forEach(f => add(new T.BoxGeometry(front + 1.3, .45, .45), steel, f, 0, trussY));
+    // line arrays hanging off the front corners, each box angled a little more
+    [-1, 1].forEach(k => { for (let i = 0; i < 9; i++) { const m = add(new T.BoxGeometry(1.1, .36, .7), std(0x0b0b0d, .85), deep / 2 + .9 + i * .02, k * (front / 2 + 1.6), trussY - 1 - i * .38); m.rotation.x = -i * .045; } });
+    // moving heads on the front truss + their haze beams (cones fading out along their length)
+    const beamTex = (() => { const c = document.createElement('canvas'); c.width = 4; c.height = 128; const x = c.getContext('2d'), g = x.createLinearGradient(0, 0, 0, 128);
+      g.addColorStop(0, 'rgba(255,255,255,1)'); g.addColorStop(.6, 'rgba(255,255,255,.25)'); g.addColorStop(1, 'rgba(255,255,255,0)'); x.fillStyle = g; x.fillRect(0, 0, 4, 128); return new T.CanvasTexture(c); })();
+    const nBeams = Math.max(6, Math.min(12, Math.round(front / 2.5)));
+    for (let i = 0; i < nBeams; i++) {
+      const lat = (i / (nBeams - 1) - .5) * front, col = [0xff3fd2, 0xfff0d0, 0x7a5cff, 0xfff0d0][i % 4];
+      const pivot = new T.Object3D(); pivot.position.copy(at(deep / 2 - .3, lat, trussY - .35)); sc.add(pivot);
+      const head = new T.Mesh(new T.CylinderGeometry(.18, .22, .4, 12), std(0x16171b, .4, .6)); pivot.add(head);
+      const lens = new T.Mesh(new T.CircleGeometry(.15, 16).rotateX(Math.PI / 2), new T.MeshBasicMaterial({ color: col, toneMapped: false })); lens.position.y = -.21; pivot.add(lens);
+      const len = trussY + 6, cone = new T.Mesh(new T.ConeGeometry(len * .11, len, 32, 1, true), new T.MeshBasicMaterial({ color: col, transparent: true, opacity: .12, alphaMap: beamTex, blending: T.AdditiveBlending, depthWrite: false, side: T.DoubleSide, fog: false }));
+      cone.geometry.translate(0, -len / 2, 0); pivot.add(cone);
+      pivot.userData = { ph: i * .83, base: yaw }; V.beams.push(pivot);
+    }
+    // stage wash: three spots on the deck, a warm one on the front of the floor
+    [[0xff4fd8, -front * .3], [0xfff2dc, 0], [0x7a5cff, front * .3]].forEach(([c, lat]) => {
+      const sp = new T.SpotLight(c, 260, trussY * 3, .5, .6, 1.7); sp.position.copy(at(deep / 2 + 2, lat, trussY)); sp.target.position.copy(at(0, lat * .5, SH)); sc.add(sp, sp.target); });
+    const fl = new T.SpotLight(0xffd9a0, 180, b.span, .7, .8, 1.6); fl.position.copy(at(deep / 2, 0, trussY)); fl.target.position.copy(at(deep / 2 + b.span * .25, 0, 0)); sc.add(fl, fl.target);
+    // glow halo behind the rig (reads as haze lit from behind)
+    const halo = new T.Sprite(new T.SpriteMaterial({ map: (() => { const c = document.createElement('canvas'); c.width = c.height = 128; const x = c.getContext('2d'), g = x.createRadialGradient(64, 64, 0, 64, 64, 64);
+      g.addColorStop(0, 'rgba(255,90,200,.55)'); g.addColorStop(.5, 'rgba(120,70,255,.18)'); g.addColorStop(1, 'rgba(0,0,0,0)'); x.fillStyle = g; x.fillRect(0, 0, 128, 128); const t = new T.CanvasTexture(c); t.colorSpace = T.SRGBColorSpace; return t; })(),
+      blending: T.AdditiveBlending, depthWrite: false, transparent: true }));
+    halo.position.copy(at(-back - 1, 0, SH + scrH * .6)); halo.scale.set(scrW * 2.2, scrH * 2.2, 1); sc.add(halo);
+    V.look0.copy(at(-back, 0, SH + 1 + scrH * .4));
+    V.stageInfo = { sx, sz, d, sd: deep };
   }
 
   // seat heights: floor level gently raked; each higher level a bowl that rises behind the one below it (or a balcony above it)
@@ -219,19 +273,31 @@
     model.ga.forEach(g => { g.e = base[g.li] || 0; });
   }
 
-  function screenTex(model, side) {
-    const c = document.createElement('canvas'); c.width = side ? 512 : 1024; c.height = side ? 690 : 430; const x = c.getContext('2d');
-    const g = x.createLinearGradient(0, 0, c.width, c.height); g.addColorStop(0, '#2a0a4a'); g.addColorStop(.45, '#d6337f'); g.addColorStop(.8, '#f39a4a'); g.addColorStop(1, '#f4cd5e');
-    x.fillStyle = g; x.fillRect(0, 0, c.width, c.height);
-    const r = x.createRadialGradient(c.width / 2, c.height * .55, 10, c.width / 2, c.height * .55, c.width * .6); r.addColorStop(0, 'rgba(255,255,255,.35)'); r.addColorStop(1, 'rgba(255,255,255,0)');
-    x.fillStyle = r; x.fillRect(0, 0, c.width, c.height);
-    x.fillStyle = '#fff'; x.textAlign = 'center'; x.textBaseline = 'middle';
-    const title = String(model.title || '').toUpperCase(); let fs = side ? 70 : 120;
-    x.font = `${fs}px Anton, Impact, sans-serif`; while (x.measureText(title).width > c.width * .86 && fs > 24) { fs -= 4; x.font = `${fs}px Anton, Impact, sans-serif`; }
-    x.shadowColor = 'rgba(0,0,0,.35)'; x.shadowBlur = 18;
-    if (side) { x.save(); x.translate(c.width / 2, c.height / 2); x.rotate(-Math.PI / 2); x.font = `${Math.min(fs * 1.4, 110)}px Anton, Impact, sans-serif`; x.fillText(title, 0, 0); x.restore(); }
-    else { x.fillText(title, c.width / 2, c.height * .46); x.font = '600 30px Inter, system-ui, sans-serif'; x.globalAlpha = .9; x.fillText(String(model.venue || '').toUpperCase(), c.width / 2, c.height * .72); }
-    const t = new T.CanvasTexture(c); t.colorSpace = T.SRGBColorSpace; return t;
+  // LED content: slow colour wash, scrolling light bars, the title; IMAG screens show a "camera" glow on a silhouette
+  function drawScreen(s, t, model) {
+    const { c } = s, x = c.getContext('2d'), W = c.width, H = c.height, a = t * .25;
+    const g = x.createLinearGradient(W * (.5 + .5 * Math.cos(a)), 0, W * (.5 - .5 * Math.cos(a)), H);
+    g.addColorStop(0, '#1a0638'); g.addColorStop(.4, `hsl(${320 + 20 * Math.sin(a * 1.3)},75%,48%)`); g.addColorStop(.8, `hsl(${28 + 10 * Math.sin(a)},90%,58%)`); g.addColorStop(1, '#f4cd5e');
+    x.fillStyle = g; x.fillRect(0, 0, W, H);
+    x.globalCompositeOperation = 'lighter';
+    for (let i = 0; i < 6; i++) { const y = ((t * 40 + i * H / 6) % (H + 40)) - 20; x.fillStyle = 'rgba(255,255,255,.05)'; x.fillRect(0, y, W, 6 + i % 3 * 4); }
+    const r = x.createRadialGradient(W / 2, H * .55, 4, W / 2, H * .55, W * .55); r.addColorStop(0, 'rgba(255,255,255,.28)'); r.addColorStop(1, 'rgba(255,255,255,0)'); x.fillStyle = r; x.fillRect(0, 0, W, H);
+    x.globalCompositeOperation = 'source-over';
+    const title = String(model.title || '').toUpperCase();
+    x.fillStyle = '#fff'; x.textAlign = 'center'; x.textBaseline = 'middle'; x.shadowColor = 'rgba(0,0,0,.35)'; x.shadowBlur = 16;
+    if (s.kind) {   // portrait IMAG: performer silhouette + title
+      x.fillStyle = 'rgba(10,4,20,.85)'; x.beginPath(); x.ellipse(W / 2, H * .38, W * .13, W * .16, 0, 0, Math.PI * 2); x.fill();
+      x.beginPath(); x.ellipse(W / 2, H * .9, W * .38, H * .32, 0, Math.PI, 0); x.fill();
+      x.fillStyle = '#fff'; let fs = 46; x.font = `${fs}px Anton, Impact, sans-serif`; while (x.measureText(title).width > W * .9 && fs > 16) { fs -= 2; x.font = `${fs}px Anton, Impact, sans-serif`; }
+      x.fillText(title, W / 2, H * .1);
+    } else {
+      let fs = 124; x.font = `${fs}px Anton, Impact, sans-serif`; while (x.measureText(title).width > W * .86 && fs > 24) { fs -= 4; x.font = `${fs}px Anton, Impact, sans-serif`; }
+      x.fillText(title, W / 2, H * .46); x.font = '600 28px Inter, system-ui, sans-serif'; x.globalAlpha = .9; x.fillText(String(model.venue || '').toUpperCase(), W / 2, H * .72); x.globalAlpha = 1;
+    }
+    x.shadowBlur = 0;
+    // LED pixel grid
+    x.fillStyle = 'rgba(0,0,0,.18)'; for (let y = 0; y < H; y += 4) x.fillRect(0, y, W, 1);
+    s.t.needsUpdate = true;
   }
   function ribbonTex(text) {
     const c = document.createElement('canvas'); c.width = 1024; c.height = 72; const x = c.getContext('2d');
@@ -243,21 +309,51 @@
     const t = new T.CanvasTexture(c); t.colorSpace = T.SRGBColorSpace; t.wrapS = T.RepeatWrapping; return t;
   }
 
-  // ── colours from state ──────────────────────────────────────────────────
+  // ── colours, pins, crowd from state ─────────────────────────────────────
   function seatColor(s) {
     const st = V.states;
     if (V.hover === s.id) return V.c.set(0xffffff);
     if (st.mine.has(s.id)) return V.c.set(GOLD);
-    if (st.off.has(s.id) || !s.tt) return V.c.set(0x2b303a);
-    V.c.set(s.color); const hsl = {}; V.c.getHSL(hsl); return V.c.setHSL(hsl.h, Math.min(hsl.s, .65), Math.max(hsl.l, .5));
+    if (st.off.has(s.id) || !s.tt) return V.c.set(0x2a2e36);
+    V.c.set(s.color); const hsl = {}; V.c.getHSL(hsl); return V.c.setHSL(hsl.h, Math.min(hsl.s, .5), Math.min(.52, Math.max(hsl.l, .36)));   // upholstery, not paint
   }
   function paint() {
-    if (!V.seatMeshes) return;
-    V.seatAt.forEach((s, i) => { const c = seatColor(s); V.seatMeshes[0].setColorAt(i, c); V.c.multiplyScalar(.8); V.seatMeshes[1].setColorAt(i, V.c); });
-    V.seatMeshes.forEach(m => { m.instanceColor.needsUpdate = true; });
-    labelText();
+    if (!V.seatMesh) return;
+    V.seatAt.forEach((s, i) => V.seatMesh.setColorAt(i, seatColor(s)));
+    if (V.seatMesh.instanceColor) V.seatMesh.instanceColor.needsUpdate = true;
+    const mine = V.seatAt.filter(s => V.states.mine.has(s.id)).slice(0, 10);
+    mine.forEach((s, i) => place(V.pins, i, s.x * M, s.e + 1.9, s.y * M, 0)); V.pins.count = mine.length; V.pins.instanceMatrix.needsUpdate = true;
+    crowd(); labelText();
   }
-  function paintOne(id) { const i = V.idx.get(id); if (i == null) return; const c = seatColor(V.seatAt[i]); V.seatMeshes[0].setColorAt(i, c); V.c.multiplyScalar(.8); V.seatMeshes[1].setColorAt(i, V.c); V.seatMeshes.forEach(m => { m.instanceColor.needsUpdate = true; }); }
+  function paintOne(id) { const i = V.idx.get(id); if (i == null) return; V.seatMesh.setColorAt(i, seatColor(V.seatAt[i])); V.seatMesh.instanceColor.needsUpdate = true; }
+  const SHIRTS = [0x1b1f2a, 0x2c2c2c, 0x5a1a2a, 0x1f3a5f, 0xd9d9d9, 0x3a3f2a, 0x101010, 0x6b4a8a, 0x8a2f2f, 0x24456b], SKIN = [0xf1c27d, 0xe0ac69, 0xc68642, 0x8d5524, 0xffdbac, 0x5c3a21];
+  function crowd() {
+    const st = V.states, seated = V.seatAt.filter(s => st.off.has(s.id) && !st.mine.has(s.id));
+    const standing = []; V.model.ga.forEach(g => { const sold = g.spots.filter(id => st.off.has(id) && !st.mine.has(id)); sold.slice(0, 600).forEach(id => standing.push([g, id])); });
+    const sig = seated.length + ':' + standing.length + ':' + (seated[0]?.id || '') + (seated[seated.length - 1]?.id || '');
+    if (sig === V.crowdSig) return; V.crowdSig = sig;
+    V.crowd.children.forEach(o => { o.geometry.dispose(); o.material.dispose(); }); V.crowd.clear();
+    const n = seated.length + standing.length; if (!n) { if (V.renderer) V.renderer.shadowMap.needsUpdate = true; return; }
+    const body = shade(new T.InstancedMesh(new T.CapsuleGeometry(.17, .34, 3, 10), std(0xffffff, .9), n), true, false);
+    const head = shade(new T.InstancedMesh(new T.SphereGeometry(.11, 12, 10), std(0xffffff, .65), n), true, false);
+    const si = V.stageInfo, tgt = V.look0;
+    let i = 0;
+    for (const s of seated) {
+      const r = rnd(s.id), lean = (r - .5) * .25;
+      place(body, i, s.x * M - Math.sin(s.yaw) * .02, s.e + .8, s.y * M + Math.cos(s.yaw) * .04, s.yaw + lean, 1, .95 + r * .15, 1);
+      place(head, i, s.x * M - Math.sin(s.yaw) * .04, s.e + 1.24 + r * .06, s.y * M - Math.cos(s.yaw) * .04, 0);
+      body.setColorAt(i, V.c.set(SHIRTS[Math.floor(r * SHIRTS.length)])); head.setColorAt(i, V.c.set(SKIN[Math.floor(rnd(s.id + 'k') * SKIN.length)])); i++;
+    }
+    for (const [g, id] of standing) {
+      const u = rnd(id + 'u') - .5, v = rnd(id + 'v') - .5, c = Math.cos(-g.ang), sn = Math.sin(-g.ang);
+      const lx = u * (g.w - .6), lz = v * (g.d - .6), x = g.pos.x + lx * c + lz * sn, z = g.pos.z - lx * sn + lz * c, r = rnd(id);
+      const yaw = Math.atan2(x - tgt.x, z - tgt.z) + (r - .5) * .6, hgt = .92 + r * .14;
+      place(body, i, x, g.e + 1.15 * hgt, z, yaw, 1, 1.25 * hgt, 1); place(head, i, x, g.e + 1.65 * hgt + .02, z, 0);
+      body.setColorAt(i, V.c.set(SHIRTS[Math.floor(r * SHIRTS.length)])); head.setColorAt(i, V.c.set(SKIN[Math.floor(rnd(id + 'k') * SKIN.length)])); i++;
+    }
+    V.crowd.add(body, head);
+    if (V.renderer) V.renderer.shadowMap.needsUpdate = true;
+  }
 
   // ── section labels (projected HTML chips) ───────────────────────────────
   function labels() {
@@ -265,7 +361,7 @@
     V.labels = V.model.secs.map(sec => {
       const ss = V.seatAt.filter(s => s.sec === sec.i), ga = V.model.ga.find(g => g.sec === sec.i);
       if (!ss.length && !ga) return null;
-      const pos = ga ? ga.pos.clone().setY(ga.e + 1.6) : new T.Vector3(ss.reduce((a, s) => a + s.x, 0) / ss.length * M, Math.max(...ss.map(s => s.e)) + 1.6, ss.reduce((a, s) => a + s.y, 0) / ss.length * M);
+      const pos = ga ? ga.pos.clone().setY(ga.e + 2.4) : new T.Vector3(ss.reduce((a, s) => a + s.x, 0) / ss.length * M, Math.max(...ss.map(s => s.e)) + 1.6, ss.reduce((a, s) => a + s.y, 0) / ss.length * M);
       const el = document.createElement('button'); el.type = 'button'; el.className = 's3d-chip'; el.dataset.s3d = 'sec'; el.dataset.v = sec.i;
       V.labelsEl.appendChild(el); return { sec, el, pos, ss, ga };
     }).filter(Boolean);
@@ -307,7 +403,6 @@
     const st = V.states, full = V.host.classList.contains('s3d-full'), n = st.mine.size, h = V.h;
     const done = full ? `<button type="button" class="btn btn-accent btn-sm" data-s3d="full">${n ? 'Done · ' + n + ' seat' + (n === 1 ? '' : 's') : 'Close'}</button>` : '';
     if (V.mode === 'seat' && V.cur) {
-      const s = V.cur.ga ? null : V.seatAt[V.idx.get(V.cur.id)];
       if (V.cur.ga) {
         const g = V.cur.ga, free = g.spots.filter(id => !st.off.has(id)).length, mine = g.spots.filter(id => st.mine.has(id)).length;
         V.barEl.innerHTML = `<div class="s3d-info"><b>${esc(g.name)}</b><small>Standing · ${g.price ? esc(h.money(g.price)) : 'Free'}${mine ? ' · ' + mine + ' yours' : ''}</small></div>
@@ -315,7 +410,7 @@
           ${st.preview ? '' : free ? `<button type="button" class="btn btn-accent btn-sm" data-s3d="ga" data-v="${esc(g.code)}">Add a spot</button>` : '<span class="chip bad">Sold out</span>'}${done}</div>`;
         return;
       }
-      if (!s) return;
+      const s = V.seatAt[V.idx.get(V.cur.id)]; if (!s) return;
       const mine = st.mine.has(s.id), off = st.off.has(s.id) || !s.tt;
       V.barEl.innerHTML = `<div class="s3d-info"><b>${esc(s.name)}</b><small>${off && !mine ? 'Not available' : `${esc(s.ttName)} · ${s.price ? esc(h.money(s.price)) : 'Free'}`}</small></div>
         <div class="s3d-acts"><button type="button" class="btn btn-ghost btn-sm s3d-back" data-s3d="back">← Map</button>
@@ -329,7 +424,7 @@
   function overviewPose() {
     const b = V.b, si = V.stageInfo, d = si.d, side = new T.Vector2(d.y, -d.x);
     const far = Math.max(...V.seatAt.map(s => (s.x * M - si.sx) * d.x + (s.y * M - si.sz) * d.y), b.span * .5);
-    const pos = new T.Vector3(si.sx + d.x * far * 1.15 + side.x * b.span * .18, Math.max(...V.seatAt.map(s => s.e), 2) + b.span * .55, si.sz + d.y * far * 1.15 + side.y * b.span * .18);
+    const pos = new T.Vector3(si.sx + d.x * far * 1.1 + side.x * b.span * .16, Math.max(...V.seatAt.map(s => s.e), 2) + b.span * .42, si.sz + d.y * far * 1.1 + side.y * b.span * .16);
     const tgt = new T.Vector3(b.cx * .5 + (si.sx + d.x * far * .35) * .5, 0, b.cz * .5 + (si.sz + d.y * far * .35) * .5);
     return { pos, tgt };
   }
@@ -340,29 +435,26 @@
   function toOverview(instant) {
     V.mode = 'orbit'; V.cur = null; bar();
     const o = V.lastOrbit || overviewPose();
-    const fin = () => { V.controls.target.copy(o.tgt); V.controls.enabled = true; V.lookNow = null; const sp = V.b.span; V.controls.minDistance = 3; V.controls.maxDistance = sp * 2.2; V.controls.update(); };
+    const fin = () => { V.controls.target.copy(o.tgt); V.controls.enabled = true; V.lookNow = null; V.controls.minDistance = 3; V.controls.maxDistance = V.b.span * 2.2; V.controls.update(); };
     if (instant) { V.camera.position.copy(o.pos); V.camera.lookAt(o.tgt); fin(); return; }
     fly(o.pos, o.tgt, 1300, 4, fin);
   }
   function rememberOrbit() { if (V.mode === 'orbit' && !V.anim) V.lastOrbit = { pos: V.camera.position.clone(), tgt: V.controls.target.clone() }; }
   function seatPose(x, z, e, yaw) {
-    const eye = new T.Vector3(x, e + EYE, z);
-    const fwd = new T.Vector3(-Math.sin(yaw), 0, -Math.cos(yaw));
-    const look = V.look0.clone();
+    const eye = new T.Vector3(x, e + EYE, z), fwd = new T.Vector3(-Math.sin(yaw), 0, -Math.cos(yaw)), look = V.look0.clone();
     // look at the stage, but never behind the seat's own facing
-    const to = look.clone().sub(eye); if (to.clone().setY(0).normalize().dot(fwd) < .2) look.copy(eye).add(fwd.multiplyScalar(20)).setY(e + 1);
+    if (look.clone().sub(eye).setY(0).normalize().dot(fwd) < .2) look.copy(eye).add(fwd.multiplyScalar(20)).setY(e + 1);
     return { eye, look };
   }
   function flySeat(s) {
     rememberOrbit();
-    const { eye, look } = seatPose(s.x * M, s.y * M, s.e, s.yaw);
-    const near = V.mode === 'seat';
+    const { eye, look } = seatPose(s.x * M, s.y * M, s.e, s.yaw), near = V.mode === 'seat';
     V.mode = 'seat'; V.cur = { id: s.id }; V.seatLook = { eye, base: look.clone().sub(eye).normalize(), yaw: 0, pitch: 0 }; bar();
     fly(eye, look, near ? 1100 : 1700, near ? 1.5 : 6, () => { V.lookNow = look.clone(); });
   }
   function flyGa(g) {
     rememberOrbit();
-    const si = V.stageInfo, eye = g.pos.clone().setY(g.e + 1.7), look = V.look0.clone();
+    const eye = g.pos.clone().setY(g.e + 1.7), look = V.look0.clone();
     if (!V.model.stage) look.copy(eye).add(new T.Vector3(0, 0, -10));
     V.mode = 'seat'; V.cur = { ga: g }; V.seatLook = { eye, base: look.clone().sub(eye).normalize(), yaw: 0, pitch: 0 }; bar();
     fly(eye, look, 1600, 6, () => { V.lookNow = look.clone(); });
@@ -371,30 +463,27 @@
     const g = V.model.ga.find(x => x.sec === i); if (g) return flyGa(g);
     const ss = V.seatAt.filter(s => s.sec === i); if (!ss.length) return;
     const free = ss.filter(s => s.tt && !V.states.off.has(s.id)), pool = free.length ? free : ss;
-    // the best open seat: middle of the section, nearest the front
-    const mx = pool.reduce((a, s) => a + s.x, 0) / pool.length, my = pool.reduce((a, s) => a + s.y, 0) / pool.length;
-    const best = pool.slice().sort((a, b) => (a.r - b.r) * 3 + (Math.hypot(a.x - mx, a.y - my) - Math.hypot(b.x - mx, b.y - my)) / 26)[0];
-    const mid = pool.slice().sort((a, b) => Math.abs(a.r - pool[0].r - 3) - Math.abs(b.r - pool[0].r - 3) || Math.hypot(a.x - mx, a.y - my) - Math.hypot(b.x - mx, b.y - my))[0] || best;
-    flySeat(mid);
+    // a good open seat: a few rows back, middle of the section
+    const mx = pool.reduce((a, s) => a + s.x, 0) / pool.length, my = pool.reduce((a, s) => a + s.y, 0) / pool.length, r0 = Math.min(...pool.map(s => s.r));
+    flySeat(pool.slice().sort((a, b) => Math.abs(a.r - r0 - 3) - Math.abs(b.r - r0 - 3) || Math.hypot(a.x - mx, a.y - my) - Math.hypot(b.x - mx, b.y - my))[0]);
   }
+  // Fly-in: straight down from high above the roof (the venue as a map, stage at the top), then descend and tilt into the overview.
   function intro() {
     if (!V.scene) return;
-    const si = V.stageInfo, d = si.d, b = V.b;
-    const floorSeats = V.seatAt.filter(s => s.li === 0);
-    const farF = floorSeats.length ? Math.max(...floorSeats.map(s => (s.x * M - si.sx) * d.x + (s.y * M - si.sz) * d.y)) : b.span * .5;
-    const at = (k, y, sideK = 0) => new T.Vector3(si.sx + d.x * k - d.y * sideK, y, si.sz + d.y * k + d.x * sideK);
-    const o = overviewPose();
-    V.path = new T.CatmullRomCurve3([at(farF + 3, 1.7), at(farF * .55 + 2, 1.9), at(si.sd + 9, 3.2), at(b.span * .3, b.span * .28, b.span * .12), o.pos], false, 'centripetal');
-    V.introT = { t0: performance.now(), dur: 7000, end: o };
+    const b = V.b, d = V.stageInfo.d, o = overviewPose();
+    const c = new T.Vector3(b.cx, 0, b.cz), high = Math.max(...V.seatAt.map(s => s.e), 2) + b.span * 1.5;
+    const p0 = new T.Vector3(b.cx + d.x * .5, high, b.cz + d.y * .5);   // a hair toward the audience so "up" on screen points at the stage
+    V.introT = { t0: performance.now(), dur: 6200, p0, c, end: o };
     V.mode = 'intro'; V.cur = null; V.anim = null; V.controls.enabled = false; V.lastOrbit = null; bar();
-    V.fade.classList.remove('off'); void V.fade.offsetWidth; V.fade.classList.add('off');
+    V.camera.position.copy(p0); V.camera.lookAt(c);
+    V.fade.style.opacity = 1;
   }
 
   // ── input ───────────────────────────────────────────────────────────────
   function pointer() {
     const el = V.renderer.domElement; let down = null;
     el.addEventListener('pointerdown', e => { down = { x: e.clientX, y: e.clientY, t: performance.now(), yaw: V.seatLook?.yaw || 0, pitch: V.seatLook?.pitch || 0 };
-      if (V.mode === 'intro') { V.introT = null; toOverview(); } });
+      if (V.mode === 'intro') { V.introT = null; V.fade.style.opacity = 0; toOverview(); } });
     el.addEventListener('pointermove', e => {
       if (down && V.mode === 'seat' && !V.anim && e.buttons) {
         const k = 3 / Math.max(300, V.host.clientWidth);
@@ -414,7 +503,7 @@
     const r = V.renderer.domElement.getBoundingClientRect();
     V.v2.set((e.clientX - r.left) / r.width * 2 - 1, -(e.clientY - r.top) / r.height * 2 + 1);
     V.ray.setFromCamera(V.v2, V.camera);
-    const h = V.ray.intersectObjects([...V.seatMeshes, ...V.gaMeshes], false)[0]; if (!h) return null;
+    const h = V.ray.intersectObjects([V.seatMesh, ...V.gaMeshes], false)[0]; if (!h) return null;
     if (h.object.userData.ga) return { ga: h.object.userData.ga };
     return { seat: V.seatAt[h.instanceId] };
   }
@@ -441,18 +530,21 @@
   // ── loop ────────────────────────────────────────────────────────────────
   function resize() {
     if (!V.renderer) return; const w = V.host.clientWidth, h = V.host.clientHeight; if (!w || !h) return;
-    V.renderer.setSize(w, h, false); V.camera.aspect = w / h; V.camera.updateProjectionMatrix(); labelText();
+    V.renderer.setSize(w, h, false); V.composer.setPixelRatio(V.renderer.getPixelRatio()); V.composer.setSize(w, h);
+    V.camera.aspect = w / h; V.camera.updateProjectionMatrix(); labelText();
   }
   function loop() {
     V.raf = requestAnimationFrame(loop);
     if (!V.host.isConnected) { cancelAnimationFrame(V.raf); V.raf = 0; if (V.host.classList.contains('s3d-full')) setFull(false); return; }
     if (!V.scene) return;
-    const now = performance.now();
+    const now = performance.now(), ts = now / 1000;
     if (V.mode === 'intro' && V.introT) {
-      const k = Math.min(1, (now - V.introT.t0) / V.introT.dur), e = ease(k);
-      V.camera.position.copy(V.path.getPoint(e));
-      const l = V.look0.clone().lerp(V.introT.end.tgt, Math.max(0, (e - .45) / .55));
-      V.camera.lookAt(l); V.lookNow = l;
+      const it = V.introT, k = Math.min(1, (now - it.t0) / it.dur), e = ease(k), dn = easeOut(k);
+      // position: from overhead to the overview spot — sideways early, height bleeding off along a slow curve
+      const p = it.p0.clone().lerp(it.end.pos, e); p.y = it.p0.y + (it.end.pos.y - it.p0.y) * dn;
+      const l = it.c.clone().lerp(it.end.tgt, e);
+      V.camera.position.copy(p); V.camera.lookAt(l); V.lookNow = l;
+      V.fade.style.opacity = Math.max(0, 1 - k / .1);   // fade in from black over the first 0.6 s
       if (k >= 1) { V.introT = null; V.lastOrbit = null; toOverview(true); }
     } else if (V.anim) {
       const a = V.anim, k = Math.min(1, (now - a.t0) / a.dur), e = ease(k);
@@ -463,12 +555,14 @@
       if (k >= 1) { V.anim = null; a.then?.(); }
     } else if (V.mode === 'seat' && V.seatLook) {
       const sl = V.seatLook, b = sl.base, yaw0 = Math.atan2(b.x, b.z), pitch0 = Math.asin(Math.max(-1, Math.min(1, b.y)));
-      const yw = yaw0 - sl.yaw, pt = pitch0 + sl.pitch * -1;
+      const yw = yaw0 - sl.yaw, pt = pitch0 - sl.pitch;
       const dir = new T.Vector3(Math.sin(yw) * Math.cos(pt), Math.sin(pt), Math.cos(yw) * Math.cos(pt));
       V.camera.position.copy(sl.eye); V.lookNow = sl.eye.clone().add(dir.multiplyScalar(10)); V.camera.lookAt(V.lookNow);
     } else if (V.mode === 'orbit') V.controls.update();
-    if (V.beams) V.beams.forEach((p, i) => { const t = now / 1000 + p.userData.ph; p.rotation.set(Math.sin(t * .7) * .5 + .35, p.userData.base + Math.sin(t * .5) * .6, Math.cos(t * .6) * .25); });
-    V.renderer.render(V.scene, V.camera);
+    V.beams?.forEach(p => { const t = ts + p.userData.ph; p.rotation.set(Math.sin(t * .6) * .45 + .4, p.userData.base + Math.sin(t * .45) * .7, Math.cos(t * .5) * .2); });
+    if (V.pins) V.pins.position.y = Math.sin(ts * 2.2) * .12;
+    if (++V.frame % 5 === 0) V.screens?.forEach(s => drawScreen(s, ts, V.model));
+    V.composer.render();
     placeLabels();
   }
 })();
